@@ -131,6 +131,67 @@ function test_compile_commands(t)
     os.tryrm(tempdir)
 end
 
+function test_cmake_fileconfig(t)
+    local cmake = find_tool("cmake")
+    if not cmake then
+        return t:skip("cmake not found")
+    end
+    local tempdir = os.tmpfile()
+    os.mkdir(tempdir)
+    os.cd(tempdir)
+
+    -- create project, main.cpp has different settings in each target
+    io.writefile("xmake.lua", [[
+target("test")
+    set_kind("binary")
+    add_files("main.cpp", {
+        defines = "FILE_NAME=\"file name\"",
+        includedirs = "file include",
+        sysincludedirs = "file sysinclude",
+        cxxflags = "-DFROM_CXXFLAGS",
+        cxflags = "-DFROM_CXFLAGS"})
+    add_files("other.cpp")
+
+target("test_default")
+    set_kind("binary")
+    add_defines("NO_FILECONFIG")
+    add_files("main.cpp", "other.cpp")
+]])
+    io.writefile("file include/file.h", "#define FROM_INCLUDEDIRS\n")
+    io.writefile("file sysinclude/sysfile.h", "#define FROM_SYSINCLUDEDIRS\n")
+    io.writefile("main.cpp", [[
+#ifdef NO_FILECONFIG
+#   if defined(FILE_NAME) || defined(FROM_CXXFLAGS) || defined(FROM_CXFLAGS)
+#       error "unexpected file settings from another target"
+#   endif
+#else
+#   if !defined(FROM_CXXFLAGS) || !defined(FROM_CXFLAGS)
+#       error "cxxflags or cxflags of the file are missing"
+#   endif
+#   include <file.h>
+#   include <sysfile.h>
+static const char name[sizeof("file name")] = FILE_NAME;
+#endif
+int main(int argc, char** argv) {
+    return 0;
+}
+]])
+    io.writefile("other.cpp", [[
+#if defined(FILE_NAME) || defined(FROM_CXXFLAGS) || defined(FROM_CXFLAGS)
+#   error "unexpected file settings from another file"
+#endif
+]])
+
+    -- generate CMakeLists.txt and build it
+    os.vrunv("xmake", {"project", "-k", "cmake"})
+    os.vrunv(cmake.program, {"-S", ".", "-B", "build"})
+    os.vrunv(cmake.program, {"--build", "build"})
+
+    -- clean up
+    os.cd(os.scriptdir())
+    os.tryrm(tempdir)
+end
+
 function test_cmake(t)
     local cmake = find_tool("cmake")
     if not cmake then

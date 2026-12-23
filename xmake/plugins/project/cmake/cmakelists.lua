@@ -120,15 +120,20 @@ function _get_relative_unix_path(filepath, outputdir)
     return os.args(filepath)
 end
 
--- get relative unix path to the cmake path
--- @see https://github.com/xmake-io/xmake/issues/2026
-function _get_relative_unix_path_to_cmake(filepath, outputdir)
+-- get unquoted relative unix path to the cmake path
+function _get_unquoted_relative_unix_path_to_cmake(filepath, outputdir)
     filepath = _translate_path(filepath, outputdir)
     filepath = path.unix(path.translate(filepath))
     if filepath and not path.is_absolute(filepath) then
         filepath = "${CMAKE_SOURCE_DIR}/" .. filepath
     end
-    return os.args(filepath)
+    return filepath
+end
+
+-- get relative unix path to the cmake path
+-- @see https://github.com/xmake-io/xmake/issues/2026
+function _get_relative_unix_path_to_cmake(filepath, outputdir)
+    return os.args(_get_unquoted_relative_unix_path_to_cmake(filepath, outputdir))
 end
 
 -- get enabled languages
@@ -741,17 +746,32 @@ function _add_target_compile_definitions(cmakelists, target)
     end
 end
 
+-- append values to the property of the given source file
+--
+-- cmake shares the source file properties between all targets in the same directory,
+-- so we must append values and restrict them to the current target.
+function _add_target_sourcefile_property(cmakelists, target, sourcefile, name, values, outputdir)
+    cmakelists:print("set_property(SOURCE %s APPEND PROPERTY %s", _get_relative_unix_path_to_cmake(sourcefile, outputdir), name)
+    for _, value in ipairs(values) do
+        cmakelists:print("    \"$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,%s>:%s>\"", target:name(), value)
+    end
+    cmakelists:print(")")
+end
+
+-- escape value in the quoted generator expression
+function _escape_genex_value(value)
+    return (value:gsub("[\\\"]", "\\%0"):gsub(">", "$<ANGLE-R>"))
+end
+
 -- add target source files flags
 function _add_target_sourcefiles_flags(cmakelists, target, sourcefile, name, outputdir)
     local fileconfig = target:fileconfig(sourcefile)
     if fileconfig then
         local flags = _get_flags_from_fileconfig(fileconfig, outputdir, name)
         if flags and #flags > 0 then
-            cmakelists:print("set_source_files_properties("
-                .. _get_relative_unix_path_to_cmake(sourcefile, outputdir)
-                .. " PROPERTIES COMPILE_OPTIONS")
             local flagstrs = {}
             for _, flag in ipairs(flags) do
+                local flag = _escape_genex_value(flag)
                 if name == "cxxflags" then
                     table.insert(flagstrs, "$<$<COMPILE_LANGUAGE:CXX>:" .. flag .. ">")
                 elseif name == "cflags" then
@@ -763,9 +783,33 @@ function _add_target_sourcefiles_flags(cmakelists, target, sourcefile, name, out
                     table.insert(flagstrs, "$<$<COMPILE_LANGUAGE:CUDA>:" .. flag .. ">")
                 end
             end
-            cmakelists:print("    \"%s\"", table.concat(flagstrs, ";"))
-            cmakelists:print(")")
+            _add_target_sourcefile_property(cmakelists, target, sourcefile, "COMPILE_OPTIONS", flagstrs, outputdir)
         end
+    end
+end
+
+-- add target source files definitions
+function _add_target_sourcefiles_definitions(cmakelists, target, sourcefile, outputdir)
+    local fileconfig = target:fileconfig(sourcefile)
+    if fileconfig and fileconfig.defines then
+        local defines = {}
+        for _, define in ipairs(fileconfig.defines) do
+            table.insert(defines, _escape_genex_value(define))
+        end
+        _add_target_sourcefile_property(cmakelists, target, sourcefile, "COMPILE_DEFINITIONS", defines, outputdir)
+    end
+end
+
+-- add target source files include directories
+function _add_target_sourcefiles_include_directories(cmakelists, target, sourcefile, outputdir)
+    local fileconfig = target:fileconfig(sourcefile)
+    if fileconfig and (fileconfig.includedirs or fileconfig.sysincludedirs) then
+        local includedirs = {}
+        -- cmake does not support system include directories for the source file
+        for _, includedir in ipairs(table.join(fileconfig.includedirs or {}, fileconfig.sysincludedirs or {})) do
+            table.insert(includedirs, _escape_genex_value(_get_unquoted_relative_unix_path_to_cmake(includedir, outputdir)))
+        end
+        _add_target_sourcefile_property(cmakelists, target, sourcefile, "INCLUDE_DIRECTORIES", includedirs, outputdir)
     end
 end
 
@@ -841,11 +885,13 @@ function _add_target_compile_options(cmakelists, target, outputdir)
         end
     end
 
-    -- add cflags/cxxflags for the specific source files
+    -- add defines, includedirs and cflags/cxxflags for the specific source files
     local sourcebatches = target:sourcebatches()
     for _, sourcebatch in table.orderpairs(sourcebatches) do
         if _sourcebatch_is_built(sourcebatch) then
             for _, sourcefile in ipairs(sourcebatch.sourcefiles) do
+                _add_target_sourcefiles_definitions(cmakelists, target, sourcefile, outputdir)
+                _add_target_sourcefiles_include_directories(cmakelists, target, sourcefile, outputdir)
                 _add_target_sourcefiles_flags(cmakelists, target, sourcefile, "cxxflags", outputdir)
                 _add_target_sourcefiles_flags(cmakelists, target, sourcefile, "cflags", outputdir)
                 _add_target_sourcefiles_flags(cmakelists, target, sourcefile, "cxflags", outputdir)
